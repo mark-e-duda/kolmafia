@@ -2943,6 +2943,27 @@ public class MaximizerTest {
     }
 
     @Test
+    void preservesBooleanFeasibilityAndNumericOptimumInFrontier() {
+      try (var _ =
+          new Cleanups(
+              withEquippableItem("shiny ring"),
+              withEquippableItem("polka-dot bow tie"),
+              withOverrideModifiers(
+                  ModifierType.ITEM, ItemPool.SHINY_RING, "Never Fumble, Item Drop: +1"),
+              withOverrideModifiers(ModifierType.ITEM, "polka-dot bow tie", "Item Drop: +100"),
+              withProperty("maximizerCombinationLimit", 0),
+              withProperty("maximizerTimeLimitSeconds", 0),
+              withProperty("maximizerCertificateMode", true))) {
+        assertTrue(maximize("never fumble, item, -tie"));
+        assertThat(
+            Maximizer.best.getModifiers().getBoolean(BooleanModifier.NEVER_FUMBLE), is(true));
+        assertThat(modFor(DoubleModifier.ITEMDROP), is(101.0));
+        assertThat(Maximizer.searchCertificate().frontierComplete(), is(true));
+        assertThat(Maximizer.searchCertificate().achieved(), is(true));
+      }
+    }
+
+    @Test
     void retainsBooleanGrantsFromOutfits() {
       try (var _ =
           new Cleanups(
