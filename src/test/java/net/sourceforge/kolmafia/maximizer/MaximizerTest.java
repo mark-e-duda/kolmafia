@@ -121,7 +121,7 @@ public class MaximizerTest {
             withEquippableItem("bounty-hunting helmet"),
             withProperty("maximizerCombinationLimit", 1))) {
       maximize("item drop");
-      assertThat(Maximizer.bestChecked, is(1));
+      assertThat(Maximizer.bestChecked, is(1L));
       assertThat(Maximizer.combinationLimit, is(1L));
     }
 
@@ -2867,11 +2867,12 @@ public class MaximizerTest {
               withOverrideModifiers(ModifierType.ITEM, ItemPool.HELMET_TURTLE, "Item Drop: +100"),
               withOverrideModifiers(
                   ModifierType.ITEM, ItemPool.TURTLE_WAX_HELMET, name + ", Item Drop: +1"),
-              withProperty("maximizerCombinationLimit", combinationLimit))) {
+              withProperty("maximizerCombinationLimit", combinationLimit),
+              withProperty("maximizerTimeLimitSeconds", 0))) {
         assertTrue(maximize(name + ", item"));
         assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "turtle wax helmet")));
         assertThat(Maximizer.best.getModifiers().getBoolean(modifier), is(true));
-        assertThat(Maximizer.bestChecked, is(combinationLimit));
+        assertThat(Maximizer.bestChecked, is((long) combinationLimit));
         var expected = Maximizer.best.equipment.clone();
         try (var _ = withProperty("maximizerCombinationLimit", 0)) {
           assertTrue(maximize(name + ", item"));
@@ -2891,11 +2892,12 @@ public class MaximizerTest {
                   ItemPool.HELMET_TURTLE,
                   "Intrinsic Effect: \"Temporary Blindness\", Item Drop: +1000"),
               withOverrideModifiers(ModifierType.ITEM, ItemPool.TURTLE_WAX_HELMET, "Item Drop: +1"),
-              withProperty("maximizerCombinationLimit", 1))) {
+              withProperty("maximizerCombinationLimit", 1),
+              withProperty("maximizerTimeLimitSeconds", 0))) {
         assertTrue(maximize("-blind, item, +current"));
         assertThat(
             Maximizer.best.equipment.get(Slot.HAT).getItemId(), is(ItemPool.TURTLE_WAX_HELMET));
-        assertThat(Maximizer.bestChecked, is(1));
+        assertThat(Maximizer.bestChecked, is(1L));
       }
     }
 
@@ -2914,10 +2916,11 @@ public class MaximizerTest {
               withOverrideModifiers(ModifierType.ITEM, ItemPool.HELMET_TURTLE, "Item Drop: +1000"),
               withOverrideModifiers(
                   ModifierType.ITEM, ItemPool.TURTLE_WAX_HELMET, "Blind, Item Drop: +1"),
-              withProperty("maximizerCombinationLimit", combinationLimit))) {
+              withProperty("maximizerCombinationLimit", combinationLimit),
+              withProperty("maximizerTimeLimitSeconds", 0))) {
         assertFalse(maximize(expression));
         assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, expectedHat)));
-        if (combinationLimit != 0) assertThat(Maximizer.bestChecked, is(1));
+        if (combinationLimit != 0) assertThat(Maximizer.bestChecked, is(1L));
       }
     }
 
@@ -2931,10 +2934,11 @@ public class MaximizerTest {
               withOverrideModifiers(ModifierType.ITEM, ItemPool.HELMET_TURTLE, "Item Drop: +100"),
               withOverrideModifiers(
                   ModifierType.ITEM, ItemPool.TURTLE_WAX_HELMET, "Never Fumble, Item Drop: +1"),
-              withProperty("maximizerCombinationLimit", 1))) {
+              withProperty("maximizerCombinationLimit", 1),
+              withProperty("maximizerTimeLimitSeconds", 0))) {
         assertTrue(maximize(expression));
         assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "turtle wax helmet")));
-        assertThat(Maximizer.bestChecked, is(1));
+        assertThat(Maximizer.bestChecked, is(1L));
       }
     }
 
@@ -2946,7 +2950,8 @@ public class MaximizerTest {
               withEquippableItem("distressed denim pants"),
               withEquippableItem("bejeweled pledge pin"),
               withOverrideModifiers(
-                  ModifierType.OUTFIT, "Frat Warrior Fatigues", "Blind, Item Drop: +20"))) {
+                  ModifierType.OUTFIT, "Frat Warrior Fatigues", "Blind, Item Drop: +20"),
+              withProperty("maximizerTimeLimitSeconds", 0))) {
         assertTrue(maximize("blind, item, -tie"));
         assertThat(Maximizer.best.getModifiers().getBoolean(BooleanModifier.BLIND), is(true));
         assertThat(Maximizer.best.equipment.get(Slot.HAT), equalTo(ItemPool.get("beer helmet")));
@@ -2963,10 +2968,11 @@ public class MaximizerTest {
           new Cleanups(
               withEquippableItem("helmet turtle"),
               withOverrideModifiers(ModifierType.ITEM, ItemPool.HELMET_TURTLE, "Item Drop: +10"),
-              withProperty("maximizerCombinationLimit", combinationLimit))) {
+              withProperty("maximizerCombinationLimit", combinationLimit),
+              withProperty("maximizerTimeLimitSeconds", 0))) {
         assertFalse(maximize("item 1000 min, -tie"));
         assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "helmet turtle")));
-        if (combinationLimit != 0) assertThat(Maximizer.bestChecked, is(1));
+        if (combinationLimit != 0) assertThat(Maximizer.bestChecked, is(1L));
       }
     }
 
@@ -4122,12 +4128,12 @@ public class MaximizerTest {
             withEquippableItem(alternative))) {
       assertTrue(maximize("item drop, -tie, current"));
       assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "bounty-hunting helmet")));
-      int combinationsWithCurrent = Maximizer.bestChecked;
+      long combinationsWithCurrent = Maximizer.bestChecked;
 
       assertTrue(maximize("item drop, -tie, -current"));
       assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "bounty-hunting helmet")));
-      assertThat(combinationsWithCurrent, greaterThan(1));
-      assertThat(Maximizer.bestChecked, is(1));
+      assertThat(combinationsWithCurrent, greaterThan(1L));
+      assertThat(Maximizer.bestChecked, is(1L));
       assertThat(combinationsWithCurrent, greaterThan(Maximizer.bestChecked));
     }
   }
@@ -4608,7 +4614,7 @@ public class MaximizerTest {
 
       assertThat(Maximizer.best.equipment.get(Slot.OFFHAND), equalTo(ItemPool.get("card sleeve")));
       assertThat(Maximizer.best.equipment.get(Slot.CARDSLEEVE), equalTo(ItemPool.get(card)));
-      assertThat(Maximizer.bestChecked, greaterThan(1));
+      assertThat(Maximizer.bestChecked, greaterThan(1L));
     }
   }
 
@@ -4633,7 +4639,7 @@ public class MaximizerTest {
       assertThat(
           SlotSet.ACCESSORY_SLOTS.stream().map(Maximizer.best.equipment::get).toList(),
           hasItem(ItemPool.get("bejeweled pledge pin")));
-      assertThat(Maximizer.bestChecked, greaterThan(1));
+      assertThat(Maximizer.bestChecked, greaterThan(1L));
     }
   }
 
@@ -4654,7 +4660,7 @@ public class MaximizerTest {
       assertThat(
           SlotSet.ACCESSORY_SLOTS.stream().map(Maximizer.best.equipment::get).toList(),
           hasItems(ItemPool.get("bitter bowtie"), ItemPool.get("brazen bracelet")));
-      assertThat(Maximizer.bestChecked, greaterThan(1));
+      assertThat(Maximizer.bestChecked, greaterThan(1L));
     }
   }
 
@@ -4689,7 +4695,7 @@ public class MaximizerTest {
           SlotSet.ACCESSORY_SLOTS.stream().map(Maximizer.best.equipment::get).toList(),
           hasItems(ItemPool.get("bitter bowtie"), ItemPool.get("brazen bracelet")));
       assertThat(Maximizer.best.equipment.get(Slot.SHIRT), equalTo(ItemPool.get("astral shirt")));
-      assertThat(Maximizer.bestChecked, greaterThan(1));
+      assertThat(Maximizer.bestChecked, greaterThan(1L));
     }
   }
 
