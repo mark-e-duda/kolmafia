@@ -253,5 +253,25 @@ public class OptionsFrameTest {
       }
       assertEquals(0, group.getSelectedIndex());
     }
+
+    @Test
+    void preferenceButtonGroupStoresStringPreference() {
+      String pref = "maximizerConsiderCodpieceGems";
+      try (var cleanups = new Cleanups(withProperty(pref, "fixed"))) {
+        ConfigQueueingPanel panel = new ConfigQueueingPanel();
+        PreferenceButtonGroup preferenceButtonGroup =
+            new PreferenceButtonGroup(pref, "Button Group", true, "fixed", "exact");
+        panel.queue(preferenceButtonGroup);
+        panel.makeLayout();
+
+        SmartButtonGroup group = preferenceButtonGroup.getButtonGroup();
+        AbstractButton[] buttons =
+            Collections.list(group.getElements()).toArray(new AbstractButton[0]);
+        group.setSelectedIndex(1);
+        fireActionListeners(buttons[1]);
+
+        assertEquals("exact", Preferences.getString(pref));
+      }
+    }
   }
 }
