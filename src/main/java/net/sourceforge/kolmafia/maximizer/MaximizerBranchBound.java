@@ -1,175 +1,217 @@
 package net.sourceforge.kolmafia.maximizer;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import net.sourceforge.kolmafia.AdventureResult;
 import net.sourceforge.kolmafia.Modifiers;
 import net.sourceforge.kolmafia.equipment.Slot;
 import net.sourceforge.kolmafia.equipment.SlotSet;
+import net.sourceforge.kolmafia.modifiers.BitmapModifier;
 import net.sourceforge.kolmafia.modifiers.BooleanModifier;
-import net.sourceforge.kolmafia.persistence.EquipmentDatabase;
+import net.sourceforge.kolmafia.modifiers.DoubleModifier;
 import net.sourceforge.kolmafia.request.EquipmentRequest;
-import net.sourceforge.kolmafia.session.EquipmentManager;
 
 /**
- * Bounds the boolean modifiers reachable from a partial equipment choice. Independent candidate
- * projections are cached once per familiar; unresolved slots contribute their optimistic union.
+ * Determines whether a partial equipment branch can still improve on the current best result.
+ *
+ * <p>The bound combines optimistic per-slot contributions with copy-aware interchangeable groups,
+ * delegating capped and signed numeric expressions to {@link MaximizerNumericBound}. Unsupported
+ * interactions decline bound construction so the Maximizer falls back to exact traversal.
  */
 final class MaximizerBranchBound {
-  private static final List<Slot> OUTFIT_SLOTS =
-      List.of(Slot.CONTAINER, Slot.HAT, Slot.SHIRT, Slot.PANTS);
+  enum CapacityMode {
+    UNRESOLVED_SLOTS,
+    FIXED
+  }
 
-  record OutfitEnvelope(
-      EnumSet<BooleanModifier> upper, Map<Slot, Map<Integer, EnumSet<BooleanModifier>>> bySlot) {}
+  record InterchangeableSlotGroup(
+      List<Slot> slots,
+      Map<Integer, Modifiers> projectionDeltas,
+      Map<Integer, Integer> copiesByItem,
+      CapacityMode capacityMode) {
+    InterchangeableSlotGroup {
+      slots = List.copyOf(slots);
+      projectionDeltas = Map.copyOf(projectionDeltas);
+      copiesByItem = Map.copyOf(copiesByItem);
+    }
 
-  private record PreparedRole(
-      Slot slot,
-      Map<Integer, EnumSet<BooleanModifier>> candidates,
-      EnumSet<BooleanModifier> possible) {}
+    int capacity() {
+      return this.slots.size();
+    }
 
-  private final EnumSet<BooleanModifier> required;
-  private final EnumSet<BooleanModifier> forbidden;
-  private final EnumSet<BooleanModifier> baseline;
-  private final EnumSet<BooleanModifier> interactions;
-  private final OutfitEnvelope outfitEnvelope;
-  private final PreparedRole[] roles;
-  private final EnumSet<BooleanModifier> lower = EnumSet.noneOf(BooleanModifier.class);
-  private final EnumSet<BooleanModifier> upper = EnumSet.noneOf(BooleanModifier.class);
-  private final EnumSet<BooleanModifier> outfitScratch = EnumSet.noneOf(BooleanModifier.class);
-  private final EnumSet<BooleanModifier> slotScratch = EnumSet.noneOf(BooleanModifier.class);
+    int remainingCapacity(MaximizerSpeculation speculation) {
+      if (this.capacityMode == CapacityMode.FIXED) return this.capacity();
+      int remaining = 0;
+      for (var slot : this.slots) {
+        if (speculation.equipment.get(slot) == null) remaining++;
+      }
+      return remaining;
+    }
+  }
+
+  private record GroupBound(InterchangeableSlotGroup group, double[] upperByCapacity) {}
+
+  private final Evaluator evaluator;
+  private final Map<Slot, Double> roleMaxima;
+  private final List<GroupBound> groupBounds;
+  private final MaximizerNumericBound numericBound;
 
   private MaximizerBranchBound(
-      EnumSet<BooleanModifier> required,
-      EnumSet<BooleanModifier> forbidden,
-      EnumSet<BooleanModifier> baseline,
-      EnumSet<BooleanModifier> interactions,
-      OutfitEnvelope outfitEnvelope,
-      PreparedRole[] roles) {
-    this.required = required;
-    this.forbidden = forbidden;
-    this.baseline = baseline;
-    this.interactions = interactions.clone();
-    this.outfitEnvelope = outfitEnvelope;
-    this.roles = roles;
+      Evaluator evaluator,
+      Map<Slot, Double> roleMaxima,
+      List<GroupBound> groupBounds,
+      MaximizerNumericBound numericBound) {
+    this.evaluator = evaluator;
+    this.roleMaxima = roleMaxima;
+    this.groupBounds = groupBounds;
+    this.numericBound = numericBound;
   }
 
-  static MaximizerBranchBound create(
-      Evaluator evaluator,
-      MaximizerSpeculation baseline,
-      SlotList<CheckedItem> possibles,
-      EnumSet<BooleanModifier> interactions,
-      OutfitEnvelope outfitEnvelope) {
-    var required = evaluator.booleanRequirements(true);
-    var forbidden = evaluator.booleanRequirements(false);
-    var mask = required.clone();
-    mask.addAll(forbidden);
-    if (mask.isEmpty()) return null;
+  static Optional<MaximizerBranchBound> create(
+      Evaluator evaluator, MaximizerSpeculation baseline, SlotList<CheckedItem> possibles) {
+    if (!evaluator.supportsNumericBranchBound(possibles)) return Optional.empty();
+    boolean legacyBoundApplicable = evaluator.supportsLegacyAdditiveBranchBound(possibles);
 
     var projectionBaseline = baseline.clone();
-    if (projectionBaseline == null) throw new IllegalStateException("Unable to clone speculation");
-    var baselineBooleans = calculateProjection(projectionBaseline.clone()).getBooleans(mask);
-    var projections = new EnumMap<Slot, Map<Integer, EnumSet<BooleanModifier>>>(Slot.class);
-    var roles = new ArrayList<PreparedRole>();
-    for (var slot : SlotSet.SLOTS) {
-      if (baseline.equipment.get(slot) != null) continue;
-      Slot role = SlotSet.ACCESSORY_SLOTS.contains(slot) ? Slot.ACCESSORY1 : slot;
-      var projected = projections.get(role);
-      if (projected == null) {
-        projected = new HashMap<>();
-        projected.put(EquipmentRequest.UNEQUIP.getItemId(), baselineBooleans);
-        for (var item : candidates(possibles, role)) {
+    if (projectionBaseline == null) return Optional.empty();
+    boolean needsNumericBound = !legacyBoundApplicable;
+    var roleMaxima = new HashMap<Slot, Double>();
+    var projections = new HashMap<Slot, Map<Integer, Modifiers>>();
+    for (var slot : baseline.equipment.keySet()) {
+      if (SlotSet.ACCESSORY_SLOTS.contains(slot) || baseline.equipment.get(slot) != null) continue;
+      double maximum = 0.0;
+      var projected = new HashMap<Integer, Modifiers>();
+      for (var item : candidates(possibles, slot)) {
+        maximum = Math.max(maximum, contribution(evaluator, projectionBaseline, slot, item));
+        if (needsNumericBound) {
           var projection = projectionBaseline.clone();
-          if (projection == null) throw new IllegalStateException("Unable to clone speculation");
-          projection.equipment.put(slot, item);
-          projected.put(item.getItemId(), calculateProjection(projection).getBooleans(mask));
+          if (projection != null) {
+            projection.equipment.put(slot, item);
+            projected.put(item.getItemId(), calculateProjection(projection));
+          }
         }
-        projected = Map.copyOf(projected);
-        projections.put(role, projected);
       }
-      var possible = EnumSet.noneOf(BooleanModifier.class);
-      projected.values().forEach(possible::addAll);
-      roles.add(new PreparedRole(slot, projected, possible));
+      roleMaxima.put(slot, maximum);
+      if (needsNumericBound) projections.put(slot, Map.copyOf(projected));
     }
-    return new MaximizerBranchBound(
-        required,
-        forbidden,
-        baselineBooleans,
-        interactions,
-        outfitEnvelope,
-        roles.toArray(PreparedRole[]::new));
+
+    var accessoryProjections = new HashMap<Integer, Modifiers>();
+    var accessoryContributions = new HashMap<Integer, Double>();
+    var accessoryCopies = new HashMap<Integer, Integer>();
+    Slot accessoryProjectionSlot =
+        baseline.equipment.entrySet().stream()
+            .filter(entry -> SlotSet.ACCESSORY_SLOTS.contains(entry.getKey()))
+            .filter(entry -> entry.getValue() == null)
+            .map(Map.Entry::getKey)
+            .findFirst()
+            .orElse(null);
+    for (var item : possibles.get(Slot.ACCESSORY1)) {
+      if (item.getItemId() <= 0) continue;
+      if (needsNumericBound && accessoryProjectionSlot != null) {
+        var projection = projectionBaseline.clone();
+        if (projection != null) {
+          projection.equipment.put(accessoryProjectionSlot, item);
+          accessoryProjections.put(item.getItemId(), calculateProjection(projection));
+        }
+      }
+      if (accessoryProjectionSlot != null) {
+        accessoryContributions.merge(
+            item.getItemId(),
+            contribution(evaluator, projectionBaseline, accessoryProjectionSlot, item),
+            Math::max);
+      }
+      accessoryCopies.merge(item.getItemId(), Math.max(0, item.getCount()), Math::max);
+    }
+    if (needsNumericBound) {
+      projections.put(Slot.ACCESSORY1, Map.copyOf(accessoryProjections));
+    }
+    var accessorySlots =
+        baseline.equipment.keySet().stream()
+            .filter(SlotSet.ACCESSORY_SLOTS::contains)
+            .filter(slot -> baseline.equipment.get(slot) == null)
+            .toList();
+    var accessoryDeltas = new HashMap<Integer, Modifiers>();
+    if (needsNumericBound) {
+      var empty = projectionBaseline.clone();
+      if (empty == null) return Optional.empty();
+      Modifiers emptyProjection = calculateProjection(empty);
+      for (var entry : accessoryProjections.entrySet()) {
+        accessoryDeltas.put(entry.getKey(), projectionDelta(emptyProjection, entry.getValue()));
+      }
+    }
+    var accessoryGroup =
+        new InterchangeableSlotGroup(
+            accessorySlots, accessoryDeltas, accessoryCopies, CapacityMode.UNRESOLVED_SLOTS);
+    var groupBounds =
+        List.of(
+            new GroupBound(
+                accessoryGroup,
+                capacityUpper(accessoryCopies, accessoryContributions, accessoryGroup.capacity())));
+    MaximizerNumericBound numericBound = null;
+    if (needsNumericBound) {
+      var empty = projectionBaseline.clone();
+      if (empty == null) return Optional.empty();
+      Modifiers emptyProjection = calculateProjection(empty);
+      var numericProjections = new HashMap<>(projections);
+      numericProjections.remove(Slot.ACCESSORY1);
+      numericBound =
+          MaximizerNumericBound.create(
+              evaluator,
+              emptyProjection,
+              projectionBaseline.equipment,
+              projectionBaseline.getModeables(),
+              numericProjections,
+              List.of(accessoryGroup),
+              0.0);
+    }
+    return Optional.of(
+        new MaximizerBranchBound(evaluator, Map.copyOf(roleMaxima), groupBounds, numericBound));
   }
 
-  boolean cannotComplete(MaximizerSpeculation speculation) {
-    this.lower.clear();
-    this.lower.addAll(this.baseline);
-    this.upper.clear();
-    this.upper.addAll(this.baseline);
-    for (var role : this.roles) {
-      var selected = speculation.equipment.get(role.slot());
-      if (selected == null) {
-        this.upper.addAll(role.possible());
-        continue;
-      }
-      var candidate = role.candidates().get(selected.getItemId());
-      // An outfit can force a piece outside the shortlist. Keep exact traversal for that branch.
-      if (candidate == null) return false;
-      this.lower.addAll(candidate);
-      this.upper.addAll(candidate);
+  boolean cannotBeat(MaximizerSpeculation speculation, MaximizerSpeculation incumbent) {
+    if (this.numericBound != null) {
+      var result = this.numericBound.evaluate(speculation);
+      if (result.minimumFailed()) return true;
+      return incumbent != null && !incumbent.failed && result.upper() < incumbent.getScore();
     }
-    // Cross-equipment grants may appear or disappear as other choices are resolved. Carry their
-    // optimistic allowance without treating a single-item projection as a guarantee.
-    this.lower.removeAll(this.interactions);
-    this.lower.removeAll(this.outfitEnvelope.upper());
-    this.upper.addAll(this.interactions);
-    this.outfitScratch.clear();
-    this.outfitScratch.addAll(this.outfitEnvelope.upper());
-    for (var entry : this.outfitEnvelope.bySlot().entrySet()) {
-      var selected = speculation.equipment.get(entry.getKey());
-      if (selected == null) continue;
-      this.slotScratch.clear();
-      var unrestricted = entry.getValue().get(-1);
-      if (unrestricted != null) this.slotScratch.addAll(unrestricted);
-      var matching = entry.getValue().get(selected.getItemId());
-      if (matching != null) this.slotScratch.addAll(matching);
-      this.outfitScratch.retainAll(this.slotScratch);
-    }
-    this.upper.addAll(this.outfitScratch);
-    return !this.upper.containsAll(this.required)
-        || !Collections.disjoint(this.lower, this.forbidden);
+    if (incumbent == null || incumbent.failed) return false;
+    return this.additiveUpperBound(speculation) < incumbent.getScore();
   }
 
-  static OutfitEnvelope outfitEnvelope(Map<Integer, EnumSet<BooleanModifier>> outfitUppers) {
-    var upper = EnumSet.noneOf(BooleanModifier.class);
-    if (outfitUppers.isEmpty()) return new OutfitEnvelope(upper, Map.of());
-    var bySlot = new EnumMap<Slot, Map<Integer, EnumSet<BooleanModifier>>>(Slot.class);
-    for (var slot : OUTFIT_SLOTS) bySlot.put(slot, new HashMap<>());
-    for (var entry : outfitUppers.entrySet()) {
-      if (entry.getValue().isEmpty()) continue;
-      var outfit = EquipmentDatabase.getOutfit(entry.getKey());
-      if (outfit == null) continue;
-      upper.addAll(entry.getValue());
-      var required = new EnumMap<Slot, Integer>(Slot.class);
-      for (var piece : outfit.getPieces()) {
-        Slot slot = EquipmentManager.itemIdToEquipmentType(piece.getItemId());
-        if (OUTFIT_SLOTS.contains(slot)) required.put(slot, piece.getItemId());
-      }
-      for (var slot : OUTFIT_SLOTS) {
-        bySlot
-            .get(slot)
-            .computeIfAbsent(
-                required.getOrDefault(slot, -1), _ -> EnumSet.noneOf(BooleanModifier.class))
-            .addAll(entry.getValue());
-      }
+  private double additiveUpperBound(MaximizerSpeculation speculation) {
+    double upper = score(this.evaluator, speculation);
+    for (var entry : this.roleMaxima.entrySet()) {
+      if (speculation.equipment.get(entry.getKey()) == null) upper += entry.getValue();
     }
-    return new OutfitEnvelope(upper, Map.copyOf(bySlot));
+    for (var groupBound : this.groupBounds) {
+      upper += groupBound.upperByCapacity()[groupBound.group().remainingCapacity(speculation)];
+    }
+    return upper;
+  }
+
+  private static double[] capacityUpper(
+      Map<Integer, Integer> copiesByItem, Map<Integer, Double> contributions, int capacity) {
+    double[] totals = new double[capacity + 1];
+    for (var entry : copiesByItem.entrySet()) {
+      double contribution = contributions.getOrDefault(entry.getKey(), 0.0);
+      double[] next = totals.clone();
+      for (int used = 0; used <= capacity; used++) {
+        int copies = Math.min(entry.getValue(), capacity - used);
+        for (int count = 1; count <= copies; count++) {
+          next[used + count] = Math.max(next[used + count], totals[used] + count * contribution);
+        }
+      }
+      totals = next;
+    }
+    for (int used = 1; used <= capacity; used++) {
+      totals[used] = Math.max(totals[used], totals[used - 1]);
+    }
+    return totals;
   }
 
   static Modifiers calculateProjection(MaximizerSpeculation projection) {
-    if (projection == null) throw new IllegalStateException("Unable to clone speculation");
     for (var slot : SlotSet.ALL_SLOTS) {
       projection.equipment.putIfAbsent(slot, EquipmentRequest.UNEQUIP);
     }
@@ -177,10 +219,46 @@ final class MaximizerBranchBound {
       if (entry.getValue() == null) entry.setValue(EquipmentRequest.UNEQUIP);
     }
     projection.setUnscored();
-    return projection.getModifiers();
+    return projection.calculate();
   }
 
-  private static Iterable<CheckedItem> candidates(SlotList<CheckedItem> possibles, Slot slot) {
+  private static Modifiers projectionDelta(Modifiers baseline, Modifiers projection) {
+    var delta = new Modifiers();
+    for (var modifier : DoubleModifier.DOUBLE_MODIFIERS) {
+      double value = projection.getDouble(modifier) - baseline.getDouble(modifier);
+      if (value != 0.0) delta.setDouble(modifier, value);
+    }
+    for (var modifier : BitmapModifier.values()) {
+      int value = projection.getRawBitmap(modifier) & ~baseline.getRawBitmap(modifier);
+      if (value != 0) delta.setBitmap(modifier, value);
+    }
+    for (var modifier : BooleanModifier.values()) {
+      if (projection.getBoolean(modifier) && !baseline.getBoolean(modifier)) {
+        delta.setBoolean(modifier, true);
+      }
+    }
+    return delta;
+  }
+
+  private static double contribution(
+      Evaluator evaluator, MaximizerSpeculation baseline, Slot slot, AdventureResult item) {
+    var projection = baseline.clone();
+    if (projection == null) return 0.0;
+    projection.equipment.put(slot, item);
+    return Math.max(0.0, score(evaluator, projection) - score(evaluator, baseline));
+  }
+
+  private static double score(Evaluator evaluator, MaximizerSpeculation speculation) {
+    var complete = speculation.clone();
+    if (complete == null) return Double.NEGATIVE_INFINITY;
+    for (var entry : complete.equipment.entrySet()) {
+      if (entry.getValue() == null) entry.setValue(EquipmentRequest.UNEQUIP);
+    }
+    complete.setUnscored();
+    return evaluator.getScore(complete.calculate());
+  }
+
+  static Iterable<CheckedItem> candidates(SlotList<CheckedItem> possibles, Slot slot) {
     if (slot == Slot.OFFHAND) {
       return java.util.stream.Stream.of(
               possibles.get(Slot.OFFHAND),

@@ -41,7 +41,16 @@ public class MaximizerSpeculation extends Speculation
   public CheckedItem attachment;
   private boolean foldables = false;
   private MaximizerBranchBound branchBound;
-  private boolean branchesPruned;
+  private MaximizerBooleanBound booleanBound;
+  private EnumSet<BooleanModifier> booleanInteractions;
+  private MaximizerBooleanBound.OutfitEnvelope booleanOutfitEnvelope;
+  private boolean booleanBoundAllowed;
+  private PruningState pruningState;
+
+  private static class PruningState {
+    boolean pruned;
+    boolean numericPrunedWhileInfeasible;
+  }
 
   @Override
   public MaximizerSpeculation clone() {
@@ -229,22 +238,26 @@ public class MaximizerSpeculation extends Speculation
       AdventureResult bestCard,
       FamiliarData useCrownFamiliar,
       FamiliarData useBjornFamiliar,
-      EnumSet<BooleanModifier> interactionBooleans,
-      MaximizerBranchBound.OutfitEnvelope outfitEnvelope,
-      boolean branchBoundAllowed)
+      boolean branchBoundAllowed,
+      EnumSet<BooleanModifier> booleanInteractions,
+      MaximizerBooleanBound.OutfitEnvelope booleanOutfitEnvelope,
+      boolean booleanBoundAllowed)
       throws MaximizerInterruptedException {
-    this.foldables = Preferences.getBoolean("maximizerFoldables");
-    this.branchesPruned = false;
-    var initial = branchBoundAllowed ? this.clone() : null;
-    if (branchBoundAllowed && initial == null) {
+    var initial = branchBoundAllowed || booleanBoundAllowed ? this.clone() : null;
+    if ((branchBoundAllowed || booleanBoundAllowed) && initial == null) {
       throw new IllegalStateException("Unable to clone speculation");
     }
     var initialFamiliarItems = possibles.get(Slot.FAMILIAR);
+    this.pruningState = new PruningState();
+    this.booleanInteractions = booleanInteractions;
+    this.booleanOutfitEnvelope = booleanOutfitEnvelope;
+    this.booleanBoundAllowed = booleanBoundAllowed;
+    this.foldables = Preferences.getBoolean("maximizerFoldables");
     this.branchBound =
         branchBoundAllowed
-            ? MaximizerBranchBound.create(
-                Maximizer.eval, this, possibles, interactionBooleans, outfitEnvelope)
+            ? MaximizerBranchBound.create(Maximizer.eval, this, possibles).orElse(null)
             : null;
+    this.prepareBooleanBound(possibles);
     this.tryOutfits(
         enthronedFamiliars,
         usefulOutfits,
@@ -258,9 +271,9 @@ public class MaximizerSpeculation extends Speculation
       possibles.set(Slot.FAMILIAR, possibles.getFamiliar(i));
       this.branchBound =
           branchBoundAllowed
-              ? MaximizerBranchBound.create(
-                  Maximizer.eval, this, possibles, interactionBooleans, outfitEnvelope)
+              ? MaximizerBranchBound.create(Maximizer.eval, this, possibles).orElse(null)
               : null;
+      this.prepareBooleanBound(possibles);
       this.tryOutfits(
           enthronedFamiliars,
           usefulOutfits,
@@ -270,9 +283,7 @@ public class MaximizerSpeculation extends Speculation
           useCrownFamiliar,
           useBjornFamiliar);
     }
-    if (this.branchesPruned && Maximizer.best.failed && initial != null) {
-      // Use the remaining budget for failed recommendations, without charging pruned completions
-      // or resetting the count of outfits already evaluated.
+    if (this.pruningState.pruned && Maximizer.best.failed && initial != null) {
       possibles.set(Slot.FAMILIAR, initialFamiliarItems);
       initial.tryAll(
           familiars,
@@ -283,10 +294,23 @@ public class MaximizerSpeculation extends Speculation
           bestCard,
           useCrownFamiliar,
           useBjornFamiliar,
-          interactionBooleans,
-          outfitEnvelope,
-          false);
+          false,
+          booleanInteractions,
+          booleanOutfitEnvelope,
+          booleanBoundAllowed && this.pruningState.numericPrunedWhileInfeasible);
     }
+  }
+
+  private void prepareBooleanBound(SlotList<CheckedItem> possibles) {
+    this.booleanBound =
+        this.booleanBoundAllowed
+            ? MaximizerBooleanBound.create(
+                Maximizer.eval,
+                this,
+                possibles,
+                this.booleanInteractions,
+                this.booleanOutfitEnvelope)
+            : null;
   }
 
   public void tryOutfits(
@@ -298,6 +322,7 @@ public class MaximizerSpeculation extends Speculation
       FamiliarData useCrownFamiliar,
       FamiliarData useBjornFamiliar)
       throws MaximizerInterruptedException {
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     for (Integer outfit : usefulOutfits.keySet()) {
       if (!usefulOutfits.get(outfit)) continue;
@@ -373,7 +398,7 @@ public class MaximizerSpeculation extends Speculation
       FamiliarData useCrownFamiliar,
       FamiliarData useBjornFamiliar)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     if (this.equipment.get(Slot.FAMILIAR) == null) {
       List<CheckedItem> possible = possibles.get(Slot.FAMILIAR);
@@ -428,7 +453,7 @@ public class MaximizerSpeculation extends Speculation
       FamiliarData useCrownFamiliar,
       FamiliarData useBjornFamiliar)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     if (this.equipment.get(Slot.CONTAINER) == null) {
       List<CheckedItem> possible = possibles.get(Slot.CONTAINER);
@@ -486,7 +511,7 @@ public class MaximizerSpeculation extends Speculation
       AdventureResult bestCard,
       FamiliarData useCrownFamiliar)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     int free = 0;
     if (this.equipment.get(Slot.ACCESSORY1) == null) ++free;
@@ -566,7 +591,7 @@ public class MaximizerSpeculation extends Speculation
       AdventureResult bestCard,
       FamiliarData useCrownFamiliar)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     if (this.equipment.get(Slot.HAT) == null) {
       List<CheckedItem> possible = possibles.get(Slot.HAT);
@@ -625,7 +650,7 @@ public class MaximizerSpeculation extends Speculation
 
   public void tryShirts(SlotList<CheckedItem> possibles, AdventureResult bestCard)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     if (this.equipment.get(Slot.SHIRT) == null) {
       boolean any = false;
@@ -667,7 +692,7 @@ public class MaximizerSpeculation extends Speculation
 
   public void tryPants(SlotList<CheckedItem> possibles, AdventureResult bestCard)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     if (this.equipment.get(Slot.PANTS) == null) {
       List<CheckedItem> possible = possibles.get(Slot.PANTS);
@@ -707,7 +732,7 @@ public class MaximizerSpeculation extends Speculation
 
   public void trySixguns(SlotList<CheckedItem> possibles, AdventureResult bestCard)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     if (this.equipment.get(Slot.HOLSTER) == null) {
       List<CheckedItem> possible = possibles.get(Slot.HOLSTER);
@@ -731,7 +756,7 @@ public class MaximizerSpeculation extends Speculation
 
   public void tryWeapons(SlotList<CheckedItem> possibles, AdventureResult bestCard)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     boolean chefstaffable =
         KoLCharacter.hasSkill(SkillPool.SPIRIT_OF_RIGATONI) || KoLCharacter.isJarlsberg();
@@ -792,7 +817,7 @@ public class MaximizerSpeculation extends Speculation
 
   public void tryOffhands(SlotList<CheckedItem> possibles, AdventureResult bestCard)
       throws MaximizerInterruptedException {
-    if (this.cannotComplete()) return;
+    if (this.cannotBeatBest()) return;
     var mark = this.mark();
     int weapon = this.equipment.get(Slot.WEAPON).getItemId();
     if (EquipmentDatabase.getHands(weapon) > 1) {
@@ -881,9 +906,15 @@ public class MaximizerSpeculation extends Speculation
     }
   }
 
-  private boolean cannotComplete() {
-    if (this.branchBound == null || !this.branchBound.cannotComplete(this)) return false;
-    this.branchesPruned = true;
+  private boolean cannotBeatBest() {
+    if (this.booleanBound != null && this.booleanBound.cannotComplete(this)) {
+      this.pruningState.pruned = true;
+      return true;
+    }
+    if (this.branchBound == null || !this.branchBound.cannotBeat(this, Maximizer.best))
+      return false;
+    this.pruningState.pruned = true;
+    this.pruningState.numericPrunedWhileInfeasible |= Maximizer.best.failed;
     return true;
   }
 

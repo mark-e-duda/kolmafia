@@ -98,6 +98,7 @@ import net.sourceforge.kolmafia.objectpool.SkillPool;
 import net.sourceforge.kolmafia.persistence.AdventureDatabase;
 import net.sourceforge.kolmafia.persistence.AdventureDatabase.Environment;
 import net.sourceforge.kolmafia.persistence.FamiliarDatabase;
+import net.sourceforge.kolmafia.persistence.ItemDatabase;
 import net.sourceforge.kolmafia.preferences.Preferences;
 import net.sourceforge.kolmafia.session.ClanManager;
 import net.sourceforge.kolmafia.session.EquipmentManager;
@@ -283,6 +284,22 @@ public class MaximizerTest {
                     containsString("(maximum achieved, no further combinations checked)"))));
       }
     }
+
+    @Test
+    public void directModifierMaximumPreservesBestRecommendation() {
+      int helmetTurtle = ItemDatabase.getItemId("helmet turtle");
+      int bountyHelmet = ItemDatabase.getItemId("bounty-hunting helmet");
+      try (var cleanups =
+          new Cleanups(
+              withEquippableItem("helmet turtle"),
+              withEquippableItem("bounty-hunting helmet"),
+              withOverrideModifiers(ModifierType.ITEM, helmetTurtle, "Food Drop: 20"),
+              withOverrideModifiers(ModifierType.ITEM, bountyHelmet, "Food Drop: 10"))) {
+        assertTrue(maximize("food drop, 15 max, -tie"));
+
+        assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "helmet turtle")));
+      }
+    }
   }
 
   @Nested
@@ -335,6 +352,26 @@ public class MaximizerTest {
       modifiers.setDouble(DoubleModifier.DAMAGE_ABSORPTION, 2.0);
       evaluator.getScore(modifiers);
       assertFalse(evaluator.failed);
+    }
+
+    @Test
+    public void directModifierMinimumUsesAvailableCopies() {
+      try (var cleanups =
+          new Cleanups(
+              withEquippableItem(ItemPool.SHINY_RING, 2),
+              withOverrideModifiers(ModifierType.ITEM, ItemPool.SHINY_RING, "Food Drop: 30"))) {
+        assertTrue(maximize("food drop 50 min, -tie"));
+
+        long recommendedCopies =
+            getBoosts().stream()
+                .filter(
+                    boost ->
+                        boost.getItem() != null
+                            && boost.getItem().getItemId() == ItemPool.SHINY_RING
+                            && SlotSet.ACCESSORY_SLOTS.contains(boost.getSlot()))
+                .count();
+        assertThat(recommendedCopies, is(2L));
+      }
     }
   }
 
@@ -432,6 +469,22 @@ public class MaximizerTest {
         assertTrue(maximize(maxStr));
         assertThat(getBoosts(), not(hasItem(recommendsSlot(Slot.WEAPON))));
       }
+    }
+  }
+
+  @Test
+  void signedDirectModifierPreservesBestRecommendation() {
+    try (var cleanups =
+        new Cleanups(
+            withEquippableItem(ItemPool.SHINY_RING, 2),
+            withEquippableItem("polka-dot bow tie"),
+            withOverrideModifiers(ModifierType.ITEM, ItemPool.SHINY_RING, "Food Drop: 30"),
+            withOverrideModifiers(ModifierType.ITEM, "polka-dot bow tie", "Food Drop: -20"))) {
+      assertTrue(maximize("-food drop, -tie"));
+
+      assertThat(getBoosts(), hasItem(recommendsSlot(Slot.ACCESSORY1, "polka-dot bow tie")));
+      assertThat(getBoosts(), not(hasItem(recommendsSlot(Slot.ACCESSORY2, "shiny ring"))));
+      assertThat(getBoosts(), not(hasItem(recommendsSlot(Slot.ACCESSORY3, "shiny ring"))));
     }
   }
 
@@ -2769,6 +2822,55 @@ public class MaximizerTest {
               withProperty("maximizerCombinationLimit", combinationLimit))) {
         assertFalse(maximize(expression));
         assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, expectedHat)));
+        if (combinationLimit != 0) assertThat(Maximizer.bestChecked, is(1));
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"never fumble, item, 200 max", "never fumble, item, +current"})
+    void prunesWhenNumericBoundsAreDisabled(String expression) {
+      try (var _ =
+          new Cleanups(
+              withEquippableItem("helmet turtle"),
+              withEquippableItem("turtle wax helmet"),
+              withOverrideModifiers(ModifierType.ITEM, ItemPool.HELMET_TURTLE, "Item Drop: +100"),
+              withOverrideModifiers(
+                  ModifierType.ITEM, ItemPool.TURTLE_WAX_HELMET, "Never Fumble, Item Drop: +1"),
+              withProperty("maximizerCombinationLimit", 1))) {
+        assertTrue(maximize(expression));
+        assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "turtle wax helmet")));
+        assertThat(Maximizer.bestChecked, is(1));
+      }
+    }
+
+    @Test
+    void retainsBooleanGrantsFromOutfits() {
+      try (var _ =
+          new Cleanups(
+              withEquippableItem("beer helmet"),
+              withEquippableItem("distressed denim pants"),
+              withEquippableItem("bejeweled pledge pin"),
+              withOverrideModifiers(
+                  ModifierType.OUTFIT, "Frat Warrior Fatigues", "Blind, Item Drop: +20"))) {
+        assertTrue(maximize("blind, item, -tie"));
+        assertThat(Maximizer.best.getModifiers().getBoolean(BooleanModifier.BLIND), is(true));
+        assertThat(Maximizer.best.equipment.get(Slot.HAT), equalTo(ItemPool.get("beer helmet")));
+        assertThat(
+            Maximizer.best.equipment.get(Slot.PANTS),
+            equalTo(ItemPool.get("distressed denim pants")));
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 1})
+    void returnsFailedRecommendationAfterNumericMinimumPruning(long combinationLimit) {
+      try (var _ =
+          new Cleanups(
+              withEquippableItem("helmet turtle"),
+              withOverrideModifiers(ModifierType.ITEM, ItemPool.HELMET_TURTLE, "Item Drop: +10"),
+              withProperty("maximizerCombinationLimit", combinationLimit))) {
+        assertFalse(maximize("item 1000 min, -tie"));
+        assertThat(getBoosts(), hasItem(recommendsSlot(Slot.HAT, "helmet turtle")));
         if (combinationLimit != 0) assertThat(Maximizer.bestChecked, is(1));
       }
     }
