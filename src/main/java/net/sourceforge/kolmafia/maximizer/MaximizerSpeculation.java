@@ -238,6 +238,7 @@ public class MaximizerSpeculation extends Speculation
       AdventureResult bestCard,
       FamiliarData useCrownFamiliar,
       FamiliarData useBjornFamiliar,
+      double interactionUpper,
       boolean branchBoundAllowed,
       EnumSet<BooleanModifier> booleanInteractions,
       MaximizerBooleanBound.OutfitEnvelope booleanOutfitEnvelope,
@@ -255,7 +256,8 @@ public class MaximizerSpeculation extends Speculation
     this.foldables = Preferences.getBoolean("maximizerFoldables");
     this.branchBound =
         branchBoundAllowed
-            ? MaximizerBranchBound.create(Maximizer.eval, this, possibles).orElse(null)
+            ? MaximizerBranchBound.create(Maximizer.eval, this, possibles, interactionUpper)
+                .orElse(null)
             : null;
     this.prepareBooleanBound(possibles);
     this.tryOutfits(
@@ -271,7 +273,8 @@ public class MaximizerSpeculation extends Speculation
       possibles.set(Slot.FAMILIAR, possibles.getFamiliar(i));
       this.branchBound =
           branchBoundAllowed
-              ? MaximizerBranchBound.create(Maximizer.eval, this, possibles).orElse(null)
+              ? MaximizerBranchBound.create(Maximizer.eval, this, possibles, interactionUpper)
+                  .orElse(null)
               : null;
       this.prepareBooleanBound(possibles);
       this.tryOutfits(
@@ -294,6 +297,7 @@ public class MaximizerSpeculation extends Speculation
           bestCard,
           useCrownFamiliar,
           useBjornFamiliar,
+          interactionUpper,
           false,
           booleanInteractions,
           booleanOutfitEnvelope,
